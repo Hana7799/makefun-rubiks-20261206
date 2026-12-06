@@ -52,3 +52,16 @@ then replace the base64 block in `main.ts` with the base64 of `solver.wasm`.
 ## License
 
 MIT (see LICENSE).
+
+## v2 changes
+
+- Search is capped at 19 moves from the start (every scramble is at most 18
+  moves, so longer incumbents only loosen the bounds), and the per-hit
+  phase-2 node cap is raised 20k -> 100k so promising G1 hits get a real
+  chance to finish short instead of aborting mid-search.
+- Node budget raised to 195M across the set (38M per cube cap), still
+  node-counted only, never clock-based, so output stays deterministic.
+- If no solution under the 19 cap is recorded for a cube, a short
+  loose-cap re-search guarantees a valid solution is always written.
+- Practice set: 751,773 (10/10 solved, lengths 19,18,19,19,19,15,20,18,19,16),
+  up from v1's 742,577.

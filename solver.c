@@ -29,7 +29,7 @@ typedef unsigned long long u64;
 #define MITM_DEPTH 7
 #define MITM_BITS 22
 #define MITM_SIZE (1u << MITM_BITS)
-#define PHASE2_CAP 20000
+#define PHASE2_CAP 100000
 
 static const u8 BASIC_CP[6][8] = {
   {3,0,1,2,4,5,6,7},{4,1,2,0,7,5,6,3},{1,5,2,3,0,4,6,7},
@@ -274,7 +274,7 @@ void init(void) {
 // ------------------------------------------------------------------- search
 static long long nodes, budget, level_deadline, phase2_deadline;
 static int aborted, level_aborted, phase2_aborted;
-static int best, best_view;
+static int best, best_view, cur_view, sol_found, early_exit;
 static u8 best_moves[32];
 static Cubie view_cubie;
 static u8 path1[24], path2[24];
@@ -306,8 +306,10 @@ static void record_solution(int depth1) {
       }
     }
   }
-  if (n < best) {
-    best = n;
+  if (n < best || !sol_found) {
+    if (n < best) best = n;
+    sol_found = 1;
+    best_view = cur_view;
     for (int i = 0; i < n; i++) best_moves[i] = seq[i];
   }
 }
@@ -316,7 +318,7 @@ static void record_solution(int depth1) {
 // depth1 + path2_len + tail < best.
 static void phase2(int corner, int ud_edge, int slice_perm, int remaining,
                    int prev_face, int depth1) {
-  if (aborted || phase2_aborted) return;
+  if (aborted || phase2_aborted || (early_exit && sol_found && best <= 20)) return;
   stat_p2++;
   if (++nodes > budget) { aborted = 1; return; }
   if (nodes > phase2_deadline) { phase2_aborted = 1; return; }
@@ -378,14 +380,18 @@ static void phase2(int corner, int ud_edge, int slice_perm, int remaining,
   }
 }
 
-static void enter_phase2(int depth1) {
-  Cubie c = view_cubie;
+static void enter_phase2(int depth1, int corner) {
+  u8 ep[12];
+  for (int i = 0; i < 12; i++) ep[i] = view_cubie.ep[i];
   for (int i = 0; i < depth1; i++) {
-    Cubie nxt; multiply(&c, &MOVE_CUBIE[path1[i]], &nxt); c = nxt;
+    const u8 *mp = MOVE_CUBIE[path1[i]].ep;
+    u8 nxt[12];
+    for (int j = 0; j < 12; j++) nxt[j] = ep[mp[j]];
+    for (int j = 0; j < 12; j++) ep[j] = nxt[j];
   }
-  int corner = corner_perm_of(&c);
-  int ud_edge = ud_edge_perm_of(&c);
-  int slice_perm = slice_perm_of(&c);
+  int ud_edge = perm_rank(ep, 8);
+  u8 sp[4]; for (int i = 0; i < 4; i++) sp[i] = ep[8 + i] - 8;
+  int slice_perm = perm_rank(sp, 4);
   int lb = prune_corner_slice[corner * 24 + slice_perm];
   int lb2 = prune_ud_slice[ud_edge * 24 + slice_perm];
   if (lb2 > lb) lb = lb2;
@@ -403,13 +409,13 @@ static int slice_buf[24][18];
 static int corner_buf[24][18];
 static void phase1(int twist, int flip, int slice, int corner, int remaining,
                    int prev_face, int depth1, int depth) {
-  if (aborted || level_aborted) return;
+  if (aborted || level_aborted || (early_exit && sol_found && best <= 20)) return;
   if (++nodes > budget) { aborted = 1; return; }
   if (nodes > level_deadline) { level_aborted = 1; return; }
   if (remaining == 0) {
     if (twist == 0 && flip == 0 && slice == SLICE_SOLVED) {
       stat_hits++;
-      enter_phase2(depth1);
+      enter_phase2(depth1, corner);
     }
     return;
   }
@@ -459,7 +465,7 @@ static void phase1(int twist, int flip, int slice, int corner, int remaining,
   }
 }
 
-static u8 input_buf[12 * 40];
+static u8 input_buf[6 * 40];
 // ------------------------------------------------------------ host interface
 // Input buffer: 6 views x 40 bytes (cp[8] co[8] ep[12] eo[12]).
 __attribute__((export_name("input_ptr"))) u8 *input_ptr(void) { return input_buf; }
@@ -471,10 +477,12 @@ __attribute__((export_name("get_hits"))) int get_hits(void) { return (int)stat_h
 __attribute__((export_name("get_p2"))) int get_p2(void) { return (int)stat_p2; }
 
 // Solve with a total node budget across the six views. Returns best length.
+static int init_best = 0;
+__attribute__((export_name("set_init_best"))) void set_init_best(int b) { init_best = b; }
 __attribute__((export_name("solve")))
 int solve(int node_budget) {
   budget = node_budget;
-  nodes = 0; aborted = 0; best = 22; best_view = -1;
+  nodes = 0; aborted = 0; best = init_best ? init_best : 19; early_exit = init_best >= 21; sol_found = 0; init_best = 0; best_view = -1;
   stat_hits = 0; stat_p2 = 0;
 
   // Per-view phase-1 lower bounds, views searched in increasing lb order.
@@ -501,26 +509,30 @@ int solve(int node_budget) {
   // Single pass: views in lb order, phase-1 depths increasing, each level
   // capped by a weighted share of the remaining budget (unused share rolls
   // forward). Weights peak at the depths where short totals usually split.
-  static const int W[7] = {1, 1, 2, 4, 8, 16, 24};
-  for (int oi = 0; oi < 6 && !aborted && best > 15; oi++) {
+    static const int W[9] = {1, 1, 2, 4, 8, 16, 24, 0, 0};
+  for (int oi = 0; oi < 6 && !aborted && best > 14; oi++) {
     int v = order[oi];
     view_cubie = cubies[v];
     int tw = twist_of(&cubies[v]), fl = flip_of(&cubies[v]), sl = slice_of(&cubies[v]);
     long long view_cap = (budget - nodes) / (6 - oi);
     long long view_deadline = nodes + view_cap;
     int wsum = 0;
-    for (int k = 0; k < 7; k++) wsum += W[k];
-    for (int k = 0; k < 7 && !aborted && best > 15; k++) {
+    for (int k = 0; k < 9; k++) wsum += W[k];
+    for (int k = 0; k < 9 && !aborted && best > 14; k++) {
       int d1 = lb1[v] + k;
-      if (d1 >= best) break;
+      if (d1 >= best || wsum == 0) break;
+      if (W[k] == 0) continue;
       long long cap = (view_deadline - nodes) * W[k] / wsum;
       wsum -= W[k];
-      int before = best;
+      cur_view = v;
       level_aborted = 0;
+      #ifdef NOCAP
+      level_deadline = budget;
+#else
       level_deadline = nodes + cap;
+#endif
       if (level_deadline > budget) level_deadline = budget;
       phase1(tw, fl, sl, corner_perm_of(&cubies[v]), d1, -1, d1, 0);
-      if (best < before) best_view = v;
     }
   }
   return best;
